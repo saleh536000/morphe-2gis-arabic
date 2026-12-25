@@ -3,7 +3,6 @@ package app.ru_apps.dgis
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.resourcePatch
 import java.io.File
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.CRC32
@@ -26,7 +25,6 @@ val arabicLocalizationPatch = resourcePatch(
     execute {
         val res = get("res")
         if (!res.isDirectory) throw PatchException("No decoded res directory to patch.")
-        val rootDir = res.parentFile
 
         // 1. Patch Android strings.xml
         val xmlStream = BundledArabicResources::class.java.getResourceAsStream("/dgis/values-ar/strings.xml")
@@ -60,54 +58,52 @@ val arabicLocalizationPatch = resourcePatch(
                 .transform(DOMSource(defDoc), StreamResult(defaultStrings))
         }
 
-        // 2. Patch libv4android.so (Qt QM dictionary + embedded resources/en -> resources/ar)
+        // 2. Extract and patch lib/arm64-v8a/libv4android.so directly via Morphe get()
         val arQmBytes = BundledArabicResources::class.java.getResourceAsStream("/dgis/ar.qm")?.readBytes()
             ?: throw PatchException("Bundled ar.qm not found.")
 
-        val soFiles = rootDir.walkTopDown().filter { it.isFile && it.name == "libv4android.so" }.toList()
-        if (soFiles.isEmpty()) throw PatchException("libv4android.so not found in decoded APK.")
+        val soFile = get("lib/arm64-v8a/libv4android.so")
+        if (!soFile.exists()) throw PatchException("lib/arm64-v8a/libv4android.so not found in APK.")
 
         val qmMagic = byteArrayOf(
             0x3c, 0xb8.toByte(), 0x64, 0x18, 0xca.toByte(), 0xef.toByte(), 0x9c.toByte(), 0x95.toByte(),
             0xcd.toByte(), 0x21, 0x1c, 0xbf.toByte(), 0x60, 0xa1.toByte(), 0xbd.toByte(), 0xdd.toByte()
         )
 
-        for (soFile in soFiles) {
-            val bytes = soFile.readBytes()
-            var patchedEngine = false
+        val bytes = soFile.readBytes()
+        var patchedEngine = false
 
-            // A) Inject ar.qm at first QM magic occurrence
-            val qmIdx = indexOf(bytes, qmMagic, 0)
-            if (qmIdx != -1 && qmIdx + arQmBytes.size <= bytes.size) {
-                System.arraycopy(arQmBytes, 0, bytes, qmIdx, arQmBytes.size)
-                patchedEngine = true
-                println("[INFO] Injected Arabic QM dictionary (5,308 strings) at offset $qmIdx")
+        // A) Inject ar.qm at first QM magic occurrence
+        val qmIdx = indexOf(bytes, qmMagic, 0)
+        if (qmIdx != -1 && qmIdx + arQmBytes.size <= bytes.size) {
+            System.arraycopy(arQmBytes, 0, bytes, qmIdx, arQmBytes.size)
+            patchedEngine = true
+            println("[INFO] Injected Arabic QM dictionary (5,308 strings) at offset $qmIdx")
+        }
+
+        // B) Swap embedded ZIP resources/en/* with resources/ar/*
+        val zipEntries = scanEmbeddedZipEntries(bytes)
+        val targets = listOf("routing/strings.json", "common_strings.json", "share_url.json")
+        var swappedFiles = 0
+        for (rel in targets) {
+            val arEntry = zipEntries["resources/ar/$rel"] ?: continue
+            val enEntry = zipEntries["resources/en/$rel"] ?: continue
+            if (arEntry.size <= enEntry.size && arEntry.compMethod == 0 && enEntry.compMethod == 0) {
+                val arContent = bytes.copyOfRange(arEntry.dataOffset, arEntry.dataOffset + arEntry.size)
+                val padded = ByteArray(enEntry.size) { ' '.code.toByte() }
+                System.arraycopy(arContent, 0, padded, 0, arContent.size)
+                System.arraycopy(padded, 0, bytes, enEntry.dataOffset, padded.size)
+
+                val crc = CRC32().apply { update(padded) }.value.toInt()
+                ByteBuffer.wrap(bytes, enEntry.headerOffset + 14, 4)
+                    .order(ByteOrder.LITTLE_ENDIAN).putInt(crc)
+                swappedFiles++
             }
+        }
+        println("[INFO] Replaced $swappedFiles embedded JSON resource bundles with official Arabic versions")
 
-            // B) Swap embedded ZIP resources/en/* with resources/ar/*
-            val zipEntries = scanEmbeddedZipEntries(bytes)
-            val targets = listOf("routing/strings.json", "common_strings.json", "share_url.json")
-            var swappedFiles = 0
-            for (rel in targets) {
-                val arEntry = zipEntries["resources/ar/$rel"] ?: continue
-                val enEntry = zipEntries["resources/en/$rel"] ?: continue
-                if (arEntry.size <= enEntry.size && arEntry.compMethod == 0 && enEntry.compMethod == 0) {
-                    val arContent = bytes.copyOfRange(arEntry.dataOffset, arEntry.dataOffset + arEntry.size)
-                    val padded = ByteArray(enEntry.size) { ' '.code.toByte() }
-                    System.arraycopy(arContent, 0, padded, 0, arContent.size)
-                    System.arraycopy(padded, 0, bytes, enEntry.dataOffset, padded.size)
-
-                    val crc = CRC32().apply { update(padded) }.value.toInt()
-                    ByteBuffer.wrap(bytes, enEntry.headerOffset + 14, 4)
-                        .order(ByteOrder.LITTLE_ENDIAN).putInt(crc)
-                    swappedFiles++
-                }
-            }
-            println("[INFO] Replaced $swappedFiles embedded JSON resource bundles with official Arabic versions")
-
-            if (patchedEngine || swappedFiles > 0) {
-                soFile.writeBytes(bytes)
-            }
+        if (patchedEngine || swappedFiles > 0) {
+            soFile.writeBytes(bytes)
         }
     }
 }
